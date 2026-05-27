@@ -1,0 +1,67 @@
+registry:
+  name: northstar-models
+  stages:
+    - name: staging
+      promoted_from: "evaluation pipeline after a completed training run"
+      promotion_rule: automatic
+      gates:
+        - "ETA MAE on frozen evaluation set <= 4.5 minutes"
+        - "ETA p95 absolute error on frozen evaluation set <= 12 minutes"
+        - "Per-region ETA MAE <= 6.0 minutes for every active delivery region"
+        - "Feature schema validation passes against feature_schema_version"
+        - "Batch evaluation report, model artifact, dataset_hash, git_sha, and run_id are all present"
+
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - "All staging gates passed for the same candidate_version"
+        - "Canary rollout succeeds for 24 hours on 10% of ETA traffic"
+        - "Canary p95 inference latency <= 150 ms at approximately 200 RPS"
+        - "Canary ETA MAE is not worse than current production by more than 3%"
+        - "No critical monitoring alerts during canary: error rate < 1% and timeout rate < 0.5%"
+      approvers:
+        - "ML lead"
+        - "Product owner"
+        - "Platform/on-call engineer"
+
+    - name: archived
+      promoted_from: "production replacement, failed staging gate, failed canary, or manual rollback decision"
+      promotion_rule: automatic
+      gates:
+        - "Archived model keeps model_uri, metrics_report_uri, dataset_hash, git_sha, run_id, and retirement_reason"
+        - "Production models are archived only after the previous production version is replaced or explicitly rolled back"
+        - "At least 10 most recent versions are retained for rollback and audit"
+
+models:
+  - name: eta
+    owner: "ML platform team"
+    serving_pattern: online
+    sla_p95_ms: 150
+    expected_rps: 200
+    retrain_frequency: "every 2 weeks"
+    primary_metric: "MAE in minutes"
+    retention_versions: 10
+
+  - name: dispatcher-routing
+    owner: "ML platform team"
+    serving_pattern: online
+    sla_p95_ms: 80
+    expected_rps: 50
+    retrain_frequency: "monthly"
+    primary_metric: "assignment success rate"
+    retention_versions: 10
+
+lineage:
+  required_fields:
+    - git_sha
+    - dataset_hash
+    - feature_schema_version
+    - training_run_id
+    - model_uri
+    - metrics_report_uri
+    - environment_image_digest
+    - config_uri
+    - random_seed
+    - created_at
+    - created_by
