@@ -1,0 +1,119 @@
+registry:
+  name: northstar-models
+  backend: mlflow
+
+  stages:
+    - name: staging
+      promoted_from: training_run
+      promotion_rule: automatic
+      gates:
+        - no_nan_or_inf_in_any_prediction
+        - eval_set_hash_matches_registry
+
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      approvers:
+        - ml-lead
+        - platform-engineer
+
+    - name: archived
+      promoted_from:
+        - production
+        - staging
+      promotion_rule: automatic
+      retention_policy:
+        keep_versions: 10
+        min_keep_days: 90
+
+  canary:
+    traffic_split_pct: 10
+    duration_hours: 24
+    auto_rollback_on_gate_breach: true
+
+models:
+  - name: eta
+    owner: ml-team
+    type: regression
+    inference_rps: 200
+    sla_p95_ms: 150
+    retraining_cadence: biweekly
+    retention_versions: 10
+    eval_dataset: eta_eval_frozen_v1
+    staging_gates:
+      - mae_minutes < 8.0
+      - mape_pct < 12.0
+      - p95_error_minutes < 20.0
+      - inference_p99_ms < 120
+    slice_gates:
+      - metric: mae_minutes
+        threshold: 10.0
+        slice: bottom_3_cities_by_delivery_volume
+    production_gates:
+      - canary_p99_latency_ms < 150
+      - canary_error_rate_pct < 0.1
+      - canary_live_mae_delta_vs_current_prod_pct < 5.0
+    monitoring:
+      tool: evidentlyai
+      checks:
+        - type: feature_drift
+          metric: psi
+          threshold: 0.2
+          features:
+            - distance_km
+            - time_of_day_bucket
+            - traffic_index
+            - pickup_zone
+        - type: outcome_drift
+          metric: mae_degradation_pct
+          threshold: 15.0
+          label_delay_hours: 2
+      check_interval_hours: 6
+      retraining_trigger: automatic
+
+  - name: dispatcher-routing
+    owner: ml-team
+    type: ranking
+    inference_rps: 50
+    sla_p95_ms: 80
+    retraining_cadence: monthly
+    retention_versions: 10
+    eval_dataset: dispatcher_eval_frozen_v1
+    staging_gates:
+      - precision_at_1 >= 0.72
+      - ndcg_at_3 >= 0.78
+      - inference_p99_ms < 60
+    slice_gates:
+      - metric: per_zone_precision_at_1
+        threshold: 0.65
+        slice: bottom_3_zones_by_courier_density
+    production_gates:
+      - canary_p99_latency_ms < 80
+      - canary_error_rate_pct < 0.1
+      - canary_acceptance_rate_delta_vs_current_prod_pct < 3.0
+    monitoring:
+      tool: evidentlyai
+      checks:
+        - type: feature_drift
+          metric: psi
+          threshold: 0.2
+          features:
+            - courier_proximity_km
+            - courier_active_deliveries
+            - zone_demand_index
+        - type: outcome_drift
+          metric: precision_at_1_degradation_pct
+          threshold: 10.0
+          label_delay_hours: 1
+      check_interval_hours: 12
+      retraining_trigger: manual
+
+lineage:
+  required_fields:
+    - git_sha
+    - dataset_hash
+    - eval_set_hash
+    - docker_image_digest
+    - random_seed
+    - mlflow_run_id
+    - training_timestamp
