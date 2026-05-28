@@ -1,0 +1,216 @@
+# NorthStar Logistics — Model Registry Specification
+# Version: 1.0.0
+# Last updated: 2025-06
+# Owner: ML Platform Team
+
+registry:
+  name: northstar-models
+  backend: mlflow          # Self-hosted MLflow on Kubernetes
+  artifact_store: s3://northstar-mlflow-artifacts
+  tracking_uri: http://mlflow.internal.northstar.com
+
+  stages:
+
+    # ──────────────────────────────────────────────────────────────────
+    # STAGING
+    # Entry point for every model that passes automated evaluation gates.
+    # No real traffic. Used for final human review before canary.
+    # ──────────────────────────────────────────────────────────────────
+    - name: staging
+      promoted_from: >
+        A completed MLflow training run where the CI evaluation job
+        sets run tag "eval_status=passed". The promotion script reads
+        this tag and registers the model artifact automatically.
+      promotion_rule: automatic
+      gates:
+        # ETA model gates
+        - name: eta_mae_global
+          description: >
+            Mean Absolute Error on frozen eval set (eval_hash pinned in registry)
+            must be ≤ 4.5 minutes. Computed on held-out 30-day delivery window.
+          threshold: "MAE ≤ 4.5 min"
+          dataset: "s3://northstar-eval/eta/frozen_eval_v3.parquet (sha256: e3b0c44298fc)"
+
+        - name: eta_p95_per_city
+          description: >
+            Per-city p95 prediction error must be ≤ 9 minutes for every city
+            with ≥ 500 deliveries in the eval set. Cities below this volume
+            threshold are excluded and flagged in the eval report.
+          threshold: "p95_error ≤ 9 min for all qualifying cities"
+
+        - name: no_data_drift_flag
+          description: >
+            The training dataset's feature distribution (PSI per feature) must
+            not exceed 0.2 vs. the previous production model's training data.
+            Drift flags block staging entry; engineer must acknowledge explicitly.
+          threshold: "PSI < 0.2 for all input features"
+
+        - name: unit_tests_green
+          description: >
+            All pytest unit tests in tests/ must pass at the git_sha logged in
+            the run. Checked by CI before eval job is launched.
+          threshold: "exit code 0, 0 failures, 0 errors"
+
+        - name: schema_compatibility
+          description: >
+            Model input/output schema (logged as MLflow model signature) must
+            be backward-compatible with the current serving contract
+            (schema version stored in registry tag "serving_schema_version").
+          threshold: "No breaking schema changes (additive changes allowed)"
+
+    # ──────────────────────────────────────────────────────────────────
+    # PRODUCTION
+    # Receives live traffic. Requires named human approvers.
+    # Canary rollout is mandatory before full promotion.
+    # ──────────────────────────────────────────────────────────────────
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - name: canary_latency
+          description: >
+            10% canary deployment must run for ≥ 30 minutes with p95 serving
+            latency ≤ 150ms (ETA) / ≤ 80ms (dispatcher) measured at the
+            Kubernetes ingress. Measured by Prometheus query:
+            histogram_quantile(0.95, rate(model_request_duration_seconds[5m]))
+          threshold: "p95_latency ≤ SLA_ms for ≥ 30 min continuous window"
+
+        - name: canary_error_rate
+          description: >
+            HTTP 5xx error rate on canary pod must stay below 0.1% during the
+            30-minute canary window. Measured by Prometheus alert rule
+            "ModelCanaryErrorRate".
+          threshold: "5xx rate < 0.1%"
+
+        - name: canary_business_metric
+          description: >
+            For ETA model only: average MAE on live predictions (computed from
+            actuals logged within 2 hours of prediction) must be within 10%
+            of the currently deployed production model's live MAE.
+            Computed by the monitoring job and posted to the PR as a comment.
+          threshold: "live_MAE_candidate ≤ live_MAE_current × 1.10"
+
+        - name: lineage_complete
+          description: >
+            All required lineage fields must be non-null in the model version
+            metadata before promotion is approved. Checked automatically by
+            the promotion script; blocks the approval UI if incomplete.
+          threshold: "All lineage.required_fields present and non-null"
+
+      approvers:
+        - role: ml_lead
+          description: >
+            Reviews eval report and canary metrics. Responsible for model quality.
+        - role: ops_lead
+          description: >
+            Reviews latency, error rate, and infrastructure readiness.
+            Confirms rollback plan is documented in the deployment PR.
+
+      rollback:
+        strategy: >
+          Re-alias "production" tag to previous version in MLflow registry.
+          ArgoCD detects alias change and redeploys within 2 minutes.
+          No retraining required. Previous version stays in registry with
+          tag "rollback_available=true" for 10 version retention window.
+
+    # ──────────────────────────────────────────────────────────────────
+    # ARCHIVED
+    # Versions that are no longer served. Retained for audit and rollback.
+    # ──────────────────────────────────────────────────────────────────
+    - name: archived
+      promoted_from: >
+        Automatic: when a new version is promoted to production, the version
+        it replaces is immediately archived (MLflow stage transition script).
+        Manual: ML Lead can archive a staging version that is abandoned.
+      promotion_rule: automatic  # for superseded prod versions
+      retention_policy:
+        versions_kept: 10        # per model; oldest deleted when limit exceeded
+        artifact_deletion: false # ONNX + metadata kept in S3; only registry entry pruned
+        audit_log_kept: forever  # MLflow transition events retained indefinitely
+
+# ──────────────────────────────────────────────────────────────────────
+# MODEL DEFINITIONS
+# ──────────────────────────────────────────────────────────────────────
+models:
+
+  - name: eta
+    owner: ml-delivery-team          # GitHub team slug; receives PagerDuty alerts
+    description: >
+      Predicts parcel arrival time at delivery address.
+      Online inference, ~200 RPS peak. Retrained every 2 weeks
+      or on drift signal (PSI > 0.2 on any top-5 feature).
+    sla_p95_ms: 150
+    retraining_cadence: "every 14 days OR on drift alert"
+    retention_versions: 10
+    framework: onnx
+    serving_schema_version: "2"
+    input_features:
+      - origin_lat_lon
+      - destination_lat_lon
+      - departure_hour
+      - day_of_week
+      - vehicle_type
+      - historical_segment_speed_p50
+    output: eta_minutes  # float, minutes from pickup
+
+  - name: dispatcher-routing
+    owner: ml-dispatch-team
+    description: >
+      Ranks available couriers for a pickup request.
+      Online inference, ~50 RPS peak. Retrained monthly
+      or on fleet composition change > 15%.
+    sla_p95_ms: 80
+    retraining_cadence: "monthly OR on fleet change signal"
+    retention_versions: 10
+    framework: onnx
+    serving_schema_version: "1"
+    input_features:
+      - courier_location_lat_lon
+      - courier_current_load
+      - pickup_lat_lon
+      - time_of_day
+      - courier_vehicle_type
+    output: courier_rank_scores  # float[], one score per candidate courier
+
+# ──────────────────────────────────────────────────────────────────────
+# LINEAGE — required on every registered model version
+# The promotion script validates these fields before allowing staging entry.
+# ──────────────────────────────────────────────────────────────────────
+lineage:
+  required_fields:
+    - field: git_sha
+      description: >
+        Full 40-character SHA of the training code commit. Must match a commit
+        on the main branch (enforced by the promotion script via GitHub API).
+      example: "a3f9c2d1e8b7054..."
+
+    - field: dataset_hash
+      description: >
+        SHA-256 hash of the DVC-versioned training dataset snapshot.
+        Logged automatically by the DVC pipeline step before training starts.
+      example: "sha256:e3b0c44298fc1c149afb"
+
+    - field: eval_dataset_hash
+      description: >
+        SHA-256 hash of the frozen evaluation dataset used to compute gates.
+        Must match the hash hardcoded in the CI eval job config (pinned, never
+        re-sampled). Different from training dataset hash.
+      example: "sha256:9f86d081884c7d65"
+
+    - field: docker_image_sha
+      description: >
+        Full digest of the Docker training image (e.g. FROM python:3.11-slim@sha256:...).
+        Pinned in the Dockerfile; logged by the training job entrypoint.
+      example: "sha256:abc123def456..."
+
+    - field: mlflow_run_id
+      description: >
+        UUID of the MLflow run that produced this model artifact.
+        Links to full params, metrics, and artifact log in the tracking server.
+      example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+
+    - field: random_seed
+      description: >
+        Integer seed passed to numpy.random.seed(), torch.manual_seed(), and
+        sklearn estimator random_state at training time. Logged as MLflow param.
+      example: 42
