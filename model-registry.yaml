@@ -1,0 +1,53 @@
+```yaml
+registry:
+  name: northstar-models
+
+  stages:
+    - name: staging
+      promoted_from: completed_training_run
+      promotion_rule: automatic
+      gates:
+        - "Validation MAE <= 4.5 minutes"
+        - "p95 inference latency <= 150 ms"
+        - "Schema validation passed"
+        - "Model artifact signed successfully"
+
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - "Canary deployment error rate < 1%"
+        - "Per-city MAE degradation <= 5%"
+        - "7-day monitoring shows no drift alerts"
+        - "Rollback tested successfully"
+      approvers:
+        - ml-team-lead
+        - platform-engineer
+
+    - name: archived
+      promoted_from: production
+      promotion_rule: automatic
+      gates:
+        - "Model inactive for 90 days"
+
+models:
+  - name: eta
+    owner: ml-platform-team
+    sla_p95_ms: 150
+    retention_versions: 10
+
+  - name: dispatcher-routing
+    owner: ml-platform-team
+    sla_p95_ms: 80
+    retention_versions: 10
+
+lineage:
+  required_fields:
+    - git_sha
+    - dataset_hash
+    - training_image_digest
+    - random_seed
+    - feature_schema_version
+    - model_uri
+    - run_id
+```
