@@ -1,0 +1,97 @@
+registry:
+  name: northstar-models
+  backend: mlflow
+  stages:
+  - name: staging
+    promoted_from: training_run
+    promotion_rule: automatic
+    gates:
+    - metric: rmse_eval_set
+      threshold: < 4.5 minutes
+      description: RMSE on frozen 90-day hold-out eval set (eval_dataset_hash locked
+        in S3 Object Lock)
+    - metric: mae_eval_set
+      threshold: < 2.8 minutes
+    - metric: per_city_rmse_bottom3
+      threshold: < 6.0 minutes
+      description: RMSE for the 3 lowest-volume cities in the eval set
+    - metric: p95_latency_ms
+      threshold: < 120 ms
+      description: Load-test at 200 RPS for 5 minutes on staging cluster
+    - check: unit_tests
+      threshold: 100% pass - zero failures, zero errors
+    - check: schema_validation
+      description: ONNX output shape matches contract [N, 1]; input dtype float32
+  - name: production
+    promoted_from: staging
+    promotion_rule: manual
+    gates:
+    - metric: canary_rmse_delta
+      threshold: < +0.3 minutes vs current production p50 RMSE over 48 h canary window
+    - metric: canary_p95_latency_ms
+      threshold: < 150 ms at 200 RPS during canary
+    - metric: per_city_rmse_bottom3_canary
+      threshold: < 6.0 minutes - same three cities as staging gate
+    - check: no_error_rate_spike
+      threshold: HTTP 5xx rate < 0.1% during canary window
+    - check: lineage_complete
+      description: All 6 required lineage fields present and non-null
+    approvers:
+    - ml_lead
+    - sre_oncall
+    notification_channels:
+    - slack:#ml-deployments
+    - pagerduty:ml-prod-approvals
+  - name: archived
+    promoted_from: production
+    promotion_rule: automatic
+    trigger: new version enters production
+    retention_policy: Keep last 10 versions; delete older after 90-day grace period
+models:
+- name: eta
+  description: Predicts parcel arrival time at delivery address
+  owner: ml-team-eta
+  inference_type: online
+  framework: onnx
+  rps_peak: 200
+  sla_p95_ms: 150
+  retrain_schedule: every 2 weeks (Monday 02:00 UTC)
+  retrain_trigger_drift_threshold: 0.15
+  retention_versions: 10
+- name: dispatcher-routing
+  description: Selects optimal courier for each pickup request
+  owner: ml-team-dispatch
+  inference_type: online
+  framework: onnx
+  rps_peak: 50
+  sla_p95_ms: 80
+  retrain_schedule: monthly (1st of month 03:00 UTC)
+  retrain_trigger_drift_threshold: 0.15
+  retention_versions: 10
+lineage:
+  required_fields:
+  - git_sha
+  - dataset_hash
+  - eval_dataset_hash
+  - mlflow_run_id
+  - base_image_digest
+  - random_seed
+  validation: strict - promotion blocked if any field is null or missing
+known_conflicts_and_mitigations:
+- conflict: Staging gate passes but canary RMSE delta regresses
+  root_cause: Staging eval set is 90-day historical; canary reflects live traffic
+    with potential distribution shift.
+  mitigation: Refresh the frozen eval set every <=6 weeks. Add an early-warning alert
+    when canary RMSE delta exceeds +0.1 min (before the hard +0.3 min gate triggers),
+    allowing optional rollback without waiting for the full 48 h window.
+- conflict: Two engineers promote different model runs to staging concurrently
+  root_cause: MLflow allows parallel registry writes without built-in locking.
+  mitigation: MLflow registry enforces a single Staging slot per model name. CI acquires
+    a Redis distributed lock (TTL 30 min) before promoting. Second push is queued
+    until the lock is released, preventing silent downgrades.
+- conflict: Drift signal triggers retraining while a canary is already in flight
+  root_cause: Airflow retrain DAG and the monitoring loopback are decoupled.
+  mitigation: 'Airflow retrain DAG checks the registry state at launch: if any version
+    is in Staging or Canary, the new retrain run is queued (not cancelled). The in-flight
+    canary completes its 48 h window first. This prevents two simultaneous production
+    changes and avoids split traffic confusion.'
