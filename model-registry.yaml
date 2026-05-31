@@ -1,0 +1,52 @@
+registry:
+  name: northstar-models
+  backend: mlflow-model-registry        # MLflow Registry backed by Postgres; artifacts in S3
+  stages:
+    - name: staging
+      promoted_from: evaluation          # a finished training run that cleared the eval harness
+      promotion_rule: automatic          # CI registers the run automatically when gates pass
+      gates:
+        # ETA is a regression model -> error + calibration gates on the FROZEN eval set
+        - "MAE on frozen eval set <= 4.0 min (>= the current Production model, no regression)"
+        - "p90 absolute error <= 9.0 min"
+        - "per-region MAE <= 6.0 min on the worst 3 regions by volume (no slice left behind)"
+        - "lineage complete: git_sha, dataset_hash, mlflow_run_id, env_digest all present and non-empty"
+        - "model card generated and serialization (ONNX) loads + scores 100 smoke rows"
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - "canary at 5% live traffic for 24h with live MAE within +10% of staging eval MAE"
+        - "p95 serving latency <= 150 ms during canary (meets SLA)"
+        - "canary error rate < 0.1% and no PSI > 0.2 drift alert during the window"
+        - "shadow-vs-prod prediction delta reviewed: no systematic bias on any region slice"
+      approvers:
+        - ml-lead                        # owns model quality / business metric sign-off
+        - on-call-sre                    # owns latency SLA and rollout safety
+    - name: archived
+      promoted_from: production          # auto-archived when a newer version reaches Production,
+      promotion_rule: automatic          # or manually if a model is pulled for an incident
+      # retention: keep last `retention_versions`; older artifacts pruned by lifecycle job
+
+models:
+  - name: eta
+    owner: eta-squad                     # ML team, NorthStar Logistics
+    sla_p95_ms: 150
+    retention_versions: 10
+    serving: online                      # ~200 RPS
+    retrain_cadence: 2w
+  - name: dispatcher-routing
+    owner: dispatch-squad
+    sla_p95_ms: 80
+    retention_versions: 10
+    serving: online                      # ~50 RPS
+    retrain_cadence: 1mo
+
+lineage:
+  required_fields:
+    - git_sha            # exact commit of the training code
+    - dataset_hash       # sha256 of the DVC-tracked dataset snapshot
+    - mlflow_run_id      # links the registered version back to its run, metrics, and params
+    - env_digest         # digest of the pinned training container image (reproducible env)
+    - random_seed        # global seed used for data split, init, and shuffling
+    - eval_set_version   # version tag of the frozen evaluation set the gates ran against
