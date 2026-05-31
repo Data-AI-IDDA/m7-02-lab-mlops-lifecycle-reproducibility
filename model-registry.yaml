@@ -1,0 +1,174 @@
+# NorthStar Logistics — Model Registry Specification
+# Version: 1.0.0
+# Owner: ML Platform Team
+
+registry:
+  name: northstar-models
+  backend: mlflow-tracking-server        # self-hosted, Postgres metadata store
+  artifact_store: s3://northstar-mlflow-artifacts
+
+  stages:
+
+    - name: staging
+      promoted_from: >
+        A completed training run whose eval_results_{run_id}.json has been
+        written to S3 and all gates below pass. Promotion is triggered
+        automatically by the post-training CI step.
+      promotion_rule: automatic
+      gates:
+        # ETA model gates (applied to the frozen weekly eval set, eval_set_hash pinned per model)
+        - id: eta_macro_mae
+          description: >
+            Macro mean-absolute-error on frozen eval set ≤ 4.2 minutes.
+            Evaluated with scripts/eval_eta.py --split frozen_weekly_eval.
+          metric: macro_mae_minutes
+          operator: lte
+          threshold: 4.2
+
+        - id: eta_city_mae_p20
+          description: >
+            Per-city MAE on the bottom-20th-percentile cities (by volume) ≤ 6.0 minutes.
+            Prevents the model from sacrificing low-volume city accuracy for global gain.
+          metric: city_mae_p20_minutes
+          operator: lte
+          threshold: 6.0
+
+        - id: eta_p95_latency
+          description: >
+            P95 inference latency on the eval harness container (c5.xlarge equivalent)
+            ≤ 150 ms. Measured by scripts/bench_latency.py --percentile 95 --n 1000.
+          metric: p95_latency_ms
+          operator: lte
+          threshold: 150
+
+        - id: lineage_completeness
+          description: >
+            Lineage manifest must contain all required_fields (see lineage section).
+            CI step lint_lineage.py fails the gate if any field is absent or empty.
+          check: lineage_manifest_valid
+          operator: eq
+          threshold: true
+
+        # Dispatcher routing model gates
+        - id: dispatcher_macro_f1
+          description: >
+            Macro F1 on frozen monthly eval set ≥ 0.82.
+            Measured with scripts/eval_dispatcher.py --split frozen_monthly_eval.
+          metric: macro_f1
+          operator: gte
+          threshold: 0.82
+          applies_to: dispatcher-routing
+
+        - id: dispatcher_city_f1_bottom3
+          description: >
+            Per-city F1 on the 3 lowest-volume cities ≥ 0.70.
+            Prevents routing errors from silently degrading underserved hubs.
+          metric: city_f1_bottom3_min
+          operator: gte
+          threshold: 0.70
+          applies_to: dispatcher-routing
+
+        - id: dispatcher_p95_latency
+          description: >
+            P95 inference latency ≤ 80 ms on eval harness container.
+          metric: p95_latency_ms
+          operator: lte
+          threshold: 80
+          applies_to: dispatcher-routing
+
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - id: canary_latency
+          description: >
+            During 30-minute canary at 10 % live traffic, P95 latency on the
+            inference service ≤ 150 ms (ETA) / 80 ms (dispatcher).
+            Measured from Datadog APM trace percentiles.
+          metric: canary_p95_latency_ms
+          operator: model_sla   # resolved per-model from sla_p95_ms below
+          window_minutes: 30
+
+        - id: canary_error_rate_delta
+          description: >
+            Absolute increase in HTTP 5xx error rate during canary vs trailing
+            7-day baseline ≤ 0.5 percentage points.
+          metric: error_rate_delta_pp
+          operator: lte
+          threshold: 0.5
+          window_minutes: 30
+
+        - id: no_regression_vs_champion
+          description: >
+            Primary metric (MAE for ETA, macro F1 for dispatcher) on frozen eval set
+            must not be worse than the current PRODUCTION model by more than 1 %.
+            Prevents accidental downgrades disguised as "equal" scores.
+          check: not_worse_than_champion
+          tolerance_pct: 1.0
+
+      approvers:
+        - role: ml-lead          # owns model quality decision
+        - role: sre-oncall       # owns production reliability decision
+      approval_policy: both_required   # all listed roles must approve; no single veto
+
+    - name: archived
+      promoted_from: >
+        Any of: (a) a STAGING version superseded when a newer version enters STAGING;
+        (b) a PRODUCTION version when a newer version is promoted to PRODUCTION;
+        (c) a version manually flagged via registry UI with archival_reason recorded.
+      promotion_rule: automatic_for_supersession   # manual override available
+      retention_policy: >
+        Metadata and eval reports retained indefinitely.
+        Model binary (ONNX) retained for retention_versions most-recent archived
+        versions; older binaries deleted from S3 to control storage cost.
+
+models:
+  - name: eta
+    owner: ml-team-logistics
+    description: Predicts shipment arrival time at delivery point.
+    inference_mode: online
+    approx_rps: 200
+    retraining_cadence: biweekly
+    sla_p95_ms: 150
+    primary_metric: macro_mae_minutes   # lower is better; directionality: minimize
+    eval_set_id: frozen_weekly_eval     # pinned dataset_hash; updated only by explicit team decision
+    retention_versions: 10             # of archived binaries kept in S3
+
+  - name: dispatcher-routing
+    owner: ml-team-dispatch
+    description: Selects optimal courier for each pickup request.
+    inference_mode: online
+    approx_rps: 50
+    retraining_cadence: monthly
+    sla_p95_ms: 80
+    primary_metric: macro_f1           # higher is better; directionality: maximize
+    eval_set_id: frozen_monthly_eval   # pinned dataset_hash
+    retention_versions: 10
+
+lineage:
+  # Every model version registered in any stage MUST supply all fields below.
+  # The CI gate `lineage_completeness` enforces this before STAGING entry.
+  required_fields:
+    - git_sha              # exact commit of training code; short SHA forbidden
+    - dataset_hash         # SHA-256 of the Parquet manifest file listing all input partitions
+    - docker_image_digest  # sha256 digest of the training container image (not a mutable tag)
+    - mlflow_run_id        # links back to all logged params, metrics, artifacts in MLflow
+    - env_hash             # SHA-256 of the pip-compiled requirements.txt (see ADR 0001)
+
+  optional_fields:
+    - feature_store_version  # if applicable; semver tag of feature pipeline that produced dataset
+    - random_seed            # must be set; documented in ADR 0001
+    - experiment_notes       # free-text; used for human audit trail
+
+notifications:
+  on_staging_entry:
+    channel: slack:#ml-staging-alerts
+  on_production_promotion:
+    channel: slack:#ml-prod-deploys
+    also_notify: pagerduty-ml-oncall
+  on_canary_rollback:
+    channel: slack:#ml-prod-deploys
+    severity: p2
+    also_notify: pagerduty-ml-oncall
+  on_gate_failure:
+    channel: slack:#ml-staging-alerts
