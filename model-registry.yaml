@@ -1,0 +1,332 @@
+# NorthStar Logistics — Model Registry Specification
+# Backed by: MLflow Tracking Server (self-managed, AWS us-east-1)
+# Artifact store: s3://northstar-mlflow-artifacts
+# Tracking URI: http://mlflow.internal.northstar.io:5000
+# Last updated: 2025-01-15
+
+registry:
+  name: northstar-models
+  backend: mlflow
+  artifact_store: s3://northstar-mlflow-artifacts
+  tracking_uri: http://mlflow.internal.northstar.io:5000
+
+  # ─────────────────────────────────────────────────────────────────
+  # Stage definitions — govern process rules (approval, triggers).
+  # Measurable gate thresholds live under models[*].staging_gates
+  # and models[*].production_gates, since ETA and dispatcher use
+  # fundamentally different performance metrics.
+  # ─────────────────────────────────────────────────────────────────
+  stages:
+    - name: staging
+      promoted_from: training_pipeline
+      promotion_rule: automatic
+      description: >
+        A model version is registered to Staging when the GitHub Actions training
+        pipeline completes and all staging_gates in the model definition pass.
+        Enforced by ci/gate_check.py, which calls MLflow
+        MlflowClient.transition_model_version_stage on success and fails the
+        CI job (blocking merge) on any gate failure.
+
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      description: >
+        Promotion from Staging to Production requires: (1) a canary deployment
+        in the serving layer that passes all production_gates over the required
+        canary window, and (2) explicit sign-off from both approvers posted in
+        Slack #model-releases (recorded by the MLflowBot integration as a
+        model version tag approver=<name> before the stage transition fires).
+      approvers:
+        - ml-lead          # Reviews canary_report: MAE delta, error rate, city slices
+        - on-call-engineer # Confirms Grafana dashboards show no anomalies
+      rollback:
+        trigger: "canary_inference_error_rate_pct > 1.0 OR canary_p99_latency_ms > 300"
+        action: auto_revert_to_previous_production
+        notify:
+          - ml-lead
+          - on-call-engineer
+          - "slack:#model-releases"
+
+    - name: archived
+      promoted_from: production
+      promotion_rule: automatic
+      trigger: new_production_stamp
+      description: >
+        The active Production model version is moved to Archived the moment a new
+        version is stamped Production. Archived versions remain queryable and
+        re-deployable (rollback path) but serve no live traffic. Versions beyond
+        retention_versions have their ONNX weights deleted from the artifact store;
+        MLflow metadata, metrics, params, and all lineage fields are retained
+        indefinitely for audit. Deletion is run by ops/prune_archived_models.py.
+
+
+# ─────────────────────────────────────────────────────────────────
+# Model definitions — metadata plus all measurable gate thresholds.
+# Every gate has an id (referenced in CI logs), a metric name, a
+# threshold with direction, and a prose description of what is
+# measured and how.
+# ─────────────────────────────────────────────────────────────────
+models:
+  - name: eta
+    description: >
+      Predicts package arrival time (minutes from pickup) for display in the
+      customer-facing delivery tracker and for internal dispatch planning.
+    owner: ml-team          # All 4 engineers rotate; ML lead is final approver
+    sla_p95_ms: 150         # End-to-end: network + ONNX inference + Feast feature fetch
+    sla_p99_ms: 200
+    inference_rps_peak: 200
+    retrain_cadence: every_2_weeks
+    retention_versions: 10
+
+    evaluation_set:
+      path: s3://northstar-eval-sets/eta/2024-q4-holdout-frozen.parquet
+      hash: sha256:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2
+      size_rows: 10000
+      description: >
+        10,000 deliveries completed in 2024-Q4, stratified by city type
+        (urban / suburban / rural) and delivery time window (AM / midday / PM / evening).
+        This set is frozen: never used in any training run, never refreshed.
+        Any replacement requires a new ADR entry and full-team sign-off.
+    canary_traffic_pct: 5
+    canary_duration_hours: 48
+
+    staging_gates:
+      # Enforced by ci/gate_check.py in order; first failure halts with exit code 1.
+
+      - id: mae_frozen_eval
+        metric: mean_absolute_error_minutes
+        threshold: "<= 4.2"
+        description: >
+          MAE in minutes on the 2024-Q4 frozen holdout set. 4.2 min equals
+          the current Production model's MAE on this set with zero tolerance —
+          the candidate must match or beat production on the holdout before
+          it can enter Staging. Computed by evaluation/run_eta_eval.py.
+
+      - id: p95_inference_latency
+        metric: p95_latency_ms
+        threshold: "<= 120"
+        description: >
+          95th-percentile single-sample ONNX forward pass latency on a c5.xlarge
+          instance. Benchmark: 1,000 consecutive samples from the holdout set,
+          no batching, 100-sample warm-up excluded. Defined in
+          benchmarks/latency_bench.py. The 120ms ceiling leaves 30ms of headroom
+          against the 150ms end-to-end SLA for network and feature fetch.
+
+      - id: long_haul_slice_regression
+        metric: mae_long_haul_relative_pct
+        threshold: "<= 5"
+        description: >
+          MAE on holdout deliveries with route distance > 50 km must not exceed
+          the current Production model's MAE on the same slice by more than 5%.
+          The "long-haul" slice is 12% of the holdout set (1,200 rows).
+          Computed by evaluation/slice_report.py. Prevents a candidate that
+          improves mean MAE by sacrificing accuracy on high-distance deliveries.
+
+      - id: model_artifact_size
+        metric: onnx_file_size_mb
+        threshold: "<= 50"
+        description: >
+          ONNX file size. Prevents accidental embedding of large lookup tables,
+          over-wide embedding layers, or misconfigured preprocessing steps from
+          inflating the artifact and degrading cold-start serving latency.
+
+    production_gates:
+      # Canary gates are evaluated by monitoring/canary_report.py at T+60h
+      # (48h traffic window plus 12h label lag for MAE computation on actuals).
+
+      - id: canary_p95_mae_delta
+        metric: canary_p95_mae_delta_minutes
+        threshold: "<= 0.5"
+        description: >
+          P95 MAE on 5% live traffic during the 48-hour canary window must not
+          exceed the current Production model's P95 MAE by more than 0.5 minutes.
+          Traffic split is managed by LaunchDarkly flag `eta_model_candidate`.
+          MAE is computed against delivery actuals (12h label lag); the canary
+          report is finalized 60 hours after the canary flag is enabled.
+
+      - id: canary_inference_error_rate
+        metric: canary_inference_error_rate_pct
+        threshold: "<= 0.05"
+        description: >
+          Inference failures (NaN output, timeout > 200ms, unhandled exception)
+          as a percentage of all canary requests in the 48-hour window.
+          Pulled from CloudWatch Logs Insights query in monitoring/canary_errors.py.
+
+      - id: per_city_mae_top10
+        metric: per_city_mae_within_15pct_of_baseline
+        threshold: "all 10 cities pass individually"
+        description: >
+          The 10 highest-volume cities by delivery count in the trailing 30 days
+          must each have canary MAE within 15% of their city-specific trailing-30-day
+          Production MAE baseline. Computed by monitoring/city_slice_report.py.
+          Prevents a model that lifts aggregate MAE by degrading a small number of
+          high-volume markets that are individually below the mean.
+
+      - id: canary_minimum_duration
+        metric: canary_elapsed_hours
+        threshold: ">= 48"
+        description: >
+          Canary must have been live for at least 48 hours before the gate check
+          is allowed to run. Ensures the candidate has been evaluated across a
+          complete weekday + weekend traffic cycle (demand patterns differ by ~22%).
+
+    monitoring:
+      engine: evidently_ai
+      psi_alert_threshold: 0.20          # Per-feature PSI; fires drift_signal.json
+      mae_degradation_alert_pct: 15      # vs 7-day rolling Production baseline
+      mae_rolling_window_days: 7
+      label_lag_hours: 12
+      auto_retrain_trigger: psi_alert    # AUTO triggers new Metaflow run
+      manual_review_trigger: mae_alert   # Opens JIRA; engineer decides
+      alert_channel: "slack:#ml-monitoring"
+      dashboard: https://grafana.internal.northstar.io/d/eta-model
+
+
+  - name: dispatcher-routing
+    description: >
+      Selects the optimal courier for each pickup request. Synchronous path:
+      a slow or wrong assignment causes cascading timeouts in the courier mobile app.
+    owner: ml-team
+    sla_p95_ms: 80          # Tighter than ETA: in the synchronous pickup-assignment path
+    sla_p99_ms: 100
+    inference_rps_peak: 50
+    retrain_cadence: monthly
+    retention_versions: 10
+
+    evaluation_set:
+      path: s3://northstar-eval-sets/dispatcher/2024-q3-holdout-frozen.parquet
+      hash: sha256:b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3
+      size_rows: 5000
+      description: >
+        5,000 dispatch events from 2024-Q3, representing the full distribution of
+        courier types (bike, car, van, motorcycle) across all active city zones.
+        Frozen; never used in any training run.
+    canary_traffic_pct: 10
+    canary_duration_hours: 72
+
+    staging_gates:
+      - id: macro_f1_frozen_eval
+        metric: macro_f1
+        threshold: ">= 0.82"
+        description: >
+          Macro F1 on the frozen 2024-Q3 holdout (5,000 dispatch events, 4 courier-type
+          classes). Macro weighting is intentional: treats all courier types equally
+          regardless of class imbalance, so a model cannot pass by ignoring motorcycle
+          couriers (8% of fleet). Computed by evaluation/run_dispatcher_eval.py.
+
+      - id: per_city_f1_bottom3
+        metric: f1_bottom3_cities_each
+        threshold: ">= 0.70 each independently"
+        description: >
+          F1 for the 3 cities with the LOWEST F1 in the current Production model
+          must each independently reach 0.70. The "bottom 3" are recomputed at each
+          evaluation against the current Production model's city-level breakdown —
+          not a fixed city list. This means a candidate cannot pass by improving
+          already-strong cities while further degrading weak ones.
+          Cities are resolved by evaluation/slice_report.py against the frozen holdout.
+
+      - id: courier_acceptance_rate_holdout
+        metric: simulated_courier_acceptance_rate
+        threshold: ">= 0.88"
+        description: >
+          Simulated courier acceptance rate on holdout dispatch scenarios.
+          Acceptance is predicted by the frozen logistic regression in
+          evaluation/acceptance_model.py (trained on 2023 accept/reject events,
+          never retrained). Acts as a proxy for route desirability from the
+          courier's perspective; a routing model that assigns sub-optimal routes
+          causes couriers to reject, which cascades into re-dispatch latency.
+
+      - id: p99_dispatcher_latency
+        metric: p99_latency_ms
+        threshold: "<= 70"
+        description: >
+          P99 latency on the dispatcher benchmark (500 samples, c5.xlarge, no
+          batching, 50-sample warm-up excluded). Defined in benchmarks/latency_bench.py.
+          Threshold is tighter than ETA's P95 gate because a P99 dispatcher timeout
+          blocks the synchronous courier-assignment API call end-to-end.
+
+    production_gates:
+      - id: canary_live_acceptance_rate
+        metric: canary_courier_acceptance_rate
+        threshold: ">= 0.89"
+        description: >
+          Live courier acceptance rate during a 10% traffic canary (72-hour window).
+          Current Production baseline is 90.2%; threshold of 0.89 allows 1.2% headroom.
+          Acceptance events are consumed from the Kafka topic `courier-actions`,
+          filtered for dispatches routed through the canary flag, by
+          monitoring/canary_acceptance_rate.py.
+
+      - id: canary_p99_dispatcher_latency
+        metric: canary_p99_latency_ms
+        threshold: "<= 80"
+        description: >
+          P99 latency during the canary window, measured from CloudWatch metric
+          `dispatcher_inference_duration_p99` on the canary task-definition revision.
+          Must hold within the 80ms SLA even under canary traffic (10% of production
+          volume, which includes peak-hour bursts).
+
+    monitoring:
+      engine: evidently_ai
+      psi_alert_threshold: 0.20
+      f1_degradation_alert_pct: 10
+      f1_rolling_window_days: 14       # Longer window: model retrains monthly
+      label_lag_hours: 0               # Acceptance is logged synchronously
+      auto_retrain_trigger: psi_alert
+      manual_review_trigger: f1_alert
+      alert_channel: "slack:#ml-monitoring"
+      dashboard: https://grafana.internal.northstar.io/d/dispatcher-model
+
+
+# ─────────────────────────────────────────────────────────────────
+# Lineage — required on every registered model version.
+# Enforced by ci/gate_check.py: missing or empty field = hard fail;
+# CI job exits 1 and the MLflow registration call is never made.
+# ─────────────────────────────────────────────────────────────────
+lineage:
+  enforcement: hard_fail
+
+  required_fields:
+    - field: git_sha
+      type: string  # full 40-character hex SHA
+      description: >
+        Exact Git commit used for training. ci/preflight.sh runs
+        `git diff --stat HEAD` and exits 1 if the working tree is dirty.
+        Logged automatically: `git rev-parse HEAD` at MLflow run start.
+
+    - field: dataset_hash
+      type: string  # sha256:<hex>
+      description: >
+        SHA-256 of dvc.lock at training time. Content-addresses the exact set of
+        Parquet files used, including label refresh files. Computed by the Metaflow
+        training step: `sha256sum dvc.lock | awk '{print "sha256:"$1}'`.
+
+    - field: mlflow_run_id
+      type: string  # UUID
+      description: >
+        UUID of the MLflow run that produced this model artifact. Links the
+        registered version back to its full params, metrics, and artifact log.
+        Enables `mlflow.get_run(run_id)` to reconstruct every training detail.
+
+    - field: feature_schema_version
+      type: string  # semantic version, e.g. "v4"
+      description: >
+        Version of the Feast feature view schema. Bumped on any change to feature
+        names, types, or aggregation windows. Stored in feast/feature_store.yaml
+        under the key `schema_version`. A mismatch between this field and the
+        serving layer's current schema version blocks deployment.
+
+    - field: training_docker_image_digest
+      type: string  # sha256:<hex>
+      description: >
+        SHA-256 digest of the Docker image used for training
+        (e.g., sha256:a3f2b1c4…). Logged by CI after `docker build --iidfile`;
+        ensures the exact Python version + library closure + glibc version
+        can be reconstructed and re-run years after the fact.
+
+    - field: training_start_utc
+      type: string  # ISO 8601, e.g. "2025-01-15T08:32:00Z"
+      description: >
+        UTC timestamp when the training job started. Used for audit trail and
+        for correlating model training with specific Feast snapshot windows
+        (feature data is time-partitioned; training_start_utc determines
+        which snapshot was current at training time).
