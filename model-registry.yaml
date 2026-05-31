@@ -1,0 +1,129 @@
+registry:
+  name: northstar-models
+  backend: mlflow  # Self-hosted MLflow on EKS; model artifacts in S3 bucket northstar-mlops-artifacts
+
+  stages:
+    - name: staging
+      promoted_from: |
+        Any training run that completes evaluation successfully. The CI job calls
+        mlflow.register_model() and transitions the version to Staging automatically
+        after all gates pass.
+      promotion_rule: automatic
+      gates:
+        # ETA model gates (applied to frozen hold-out set, never touched during training)
+        - metric: eta.mae_minutes
+          threshold: "≤ 4.2"
+          description: Mean absolute error in minutes on the global hold-out set
+        - metric: eta.p90_abs_error_minutes
+          threshold: "≤ 8.0"
+          description: 90th-percentile absolute error; catches heavy-tail failures
+        - metric: eta.per_city_mae
+          threshold: "≤ 5.5 for the bottom 3 cities by volume"
+          description: Prevents model from ignoring low-traffic cities
+        # Dispatcher routing model gates
+        - metric: dispatcher.macro_f1
+          threshold: "≥ 0.82"
+          description: Macro-averaged F1 on the frozen routing hold-out set
+        - metric: dispatcher.per_city_f1
+          threshold: "≥ 0.70 for every city with ≥ 200 test samples"
+          description: City-level floor; model may not sacrifice minority cities for average gain
+        # Shared infrastructure gates
+        - check: inference_latency_p95_ms
+          threshold: "≤ 120ms"
+          description: >
+            Measured by running 1000 requests through the model server container
+            in CI (CPU, 2 vCPU, 4 GB RAM). Must be well below the SLA headroom.
+        - check: schema_validation
+          threshold: pass
+          description: >
+            Input/output schema checked against the registered feature schema version.
+            Fails if feature names, dtypes, or cardinality bounds differ.
+        - check: unit_tests
+          threshold: pass
+          description: All pytest tests in tests/ pass on the training container image.
+
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - check: shadow_traffic_mae_delta
+          threshold: "Challenger MAE ≤ Champion MAE × 1.02"
+          description: >
+            Shadow deployment runs challenger alongside champion for 48 hours
+            on live traffic. Challenger must not regress MAE by more than 2%.
+        - check: canary_p95_latency
+          threshold: "≤ 150ms at 10% traffic split over 2 hours"
+          description: >
+            Canary rollout to 10% of production traffic. p95 latency must stay
+            within SLA. Measured by Datadog APM.
+        - check: canary_error_rate
+          threshold: "< 0.1% HTTP 5xx over the canary window"
+          description: Any spike in server errors during canary blocks promotion.
+        - metric: canary_mae_minutes
+          threshold: "≤ champion + 0.3 minutes"
+          description: >
+            Canary prediction quality must stay within 0.3 minutes MAE of the
+            current champion, measured on the overlapping traffic slice.
+      approvers:
+        - ml_lead          # Senior ML engineer; reviews eval report + canary metrics
+        - sre_oncall       # SRE on-call; reviews latency and error rate dashboard
+      notes: >
+        Both approvers must click Approve in the MLflow UI (or via CLI
+        `mlflow models transition-stage`) within 72 hours of canary start.
+        Canary auto-rolls-back if error_rate > 1% at any point, regardless of approval status.
+
+    - name: archived
+      promoted_from: |
+        Automatic archival is triggered in two cases:
+        1. A new version is promoted to Production — the version at N-2 is archived.
+        2. A Staging version fails shadow or canary review — it is archived immediately.
+        Archival is executed by the deployment pipeline, not manually.
+      promotion_rule: automatic
+      retention_policy: >
+        Archived model artifacts (weights + metadata) are retained in S3 for 12 months,
+        then transitioned to S3 Glacier. MLflow metadata records are kept indefinitely.
+
+models:
+  - name: eta
+    owner: ml-platform-team
+    description: Predicts parcel arrival time at delivery address. Online inference.
+    inference_mode: online
+    target_rps: 200
+    sla_p95_ms: 150
+    retraining_cadence: every_2_weeks
+    retention_versions: 10  # Keep 10 versions in MLflow; older artifacts go to Glacier
+    feature_store_namespace: eta_features_v2
+    monitoring:
+      psi_threshold: 0.2          # Population Stability Index on input features; triggers alert
+      prediction_drift_ks_p: 0.01 # KS-test p-value threshold on prediction distribution
+      latency_alert_p95_ms: 160   # Alert at 160ms (10ms headroom before SLA breach)
+      retraining_trigger: drift_signal_or_schedule  # whichever fires first
+
+  - name: dispatcher-routing
+    owner: dispatch-ml-team
+    description: Assigns pickup requests to couriers. Online inference.
+    inference_mode: online
+    target_rps: 50
+    sla_p95_ms: 80
+    retraining_cadence: monthly
+    retention_versions: 10
+    feature_store_namespace: dispatcher_features_v1
+    monitoring:
+      psi_threshold: 0.2
+      prediction_drift_ks_p: 0.01
+      latency_alert_p95_ms: 90
+      retraining_trigger: drift_signal_or_schedule
+
+lineage:
+  required_fields:
+    - git_sha           # Full 40-char commit SHA of the training code that produced the run
+    - dataset_hash      # SHA-256 of the DVC-tracked dataset snapshot used for training
+    - dataset_version   # Human-readable DVC tag, e.g. eta-features-2024-06-01
+    - training_image    # Docker image digest (sha256:...) of the container used for training
+    - feature_schema_version  # Semver of the feature schema at training time; must match serving schema
+    - random_seed       # Integer seed passed to all stochastic operations
+    - mlflow_run_id     # UUID of the MLflow run; links to params, metrics, and artifact store
+  notes: >
+    All required_fields are logged automatically by the training harness (train.py).
+    A pre-registration hook in the CI pipeline rejects any run missing one or more fields.
+    Lineage records are immutable after registration; any amendment requires a new run.
