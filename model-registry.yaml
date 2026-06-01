@@ -1,0 +1,42 @@
+registry:
+  name: northstar-models
+  stages:
+    - name: staging
+      promoted_from: Completed training pipeline run on the main branch
+      promotion_rule: automatic
+      gates:
+        - Model artifact is successfully parsed and loaded using the target runtime environment (ONNX Runtime / Triton Server)
+        - Global Mean Absolute Error (MAE) on the validation dataset is <= 180.0 seconds (for ETA model)
+        - Area Under the ROC Curve (ROC-AUC) on the validation dataset is >= 0.85 (for Dispatcher Routing model)
+        - Dependency check passes (pip-audit scans return zero high or critical security vulnerabilities)
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - Load test execution validates that P95 latency is <= 120ms at a simulated peak load of 300 RPS
+        - Performance check on data slices shows that MAE is <= 210.0 seconds for the bottom 3 lowest-performing cities (ETA model)
+        - Integration test verification completes successfully in the staging Kubernetes namespace with zero failed mock requests
+        - Canary rollout of 5% traffic runs for 24 hours with zero 5xx HTTP response codes and zero memory usage spikes
+      approvers:
+        - Principal ML Engineer
+        - Platform Engineering Lead
+    - name: archived
+      promoted_from: Newer model version promoted to production stage, or manual decommission due to upstream API contract changes
+
+models:
+  - name: eta
+    owner: ETA-Optimization-Squad
+    sla_p95_ms: 150
+    retention_versions: 10
+  - name: dispatcher-routing
+    owner: Dispatch-Routing-Squad
+    sla_p95_ms: 80
+    retention_versions: 10
+
+lineage:
+  required_fields:
+    - git_sha
+    - dataset_hash
+    - mlflow_run_id
+    - docker_image_digest
+    - hyperparameters_config_hash
