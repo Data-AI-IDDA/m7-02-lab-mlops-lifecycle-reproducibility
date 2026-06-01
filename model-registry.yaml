@@ -1,0 +1,41 @@
+registry:
+  name: northstar-models
+  stages:
+    - name: staging
+      promoted_from: training_pipeline_completion
+      promotion_rule: automatic
+      gates:
+        - "Code validation: Training script executed from a clean main branch with no uncommitted changes."
+        - "Performance baseline: ETA Model MAE ≤ 4.5 minutes on the holdout evaluation set."
+        - "Performance baseline: Dispatcher Model Macro F1 Score ≥ 0.88 on the holdout evaluation set."
+        - "SLA validation: Sub-50ms inference latency during mock load tests mimicking 1.5x peak RPS."
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - "Shadow deployment validation: 48 hours in shadow mode with zero runtime exceptions or timeout spikes."
+        - "Slice accuracy check: ETA Model error variance does not exceed +15% on the lowest-performing 3 delivery regions."
+        - "Canary threshold: Successful canary deployment route serving 5% of production traffic for 4 hours with stable p95 latency."
+      approvers:
+        - Lead ML Engineer
+        - Platform Operations Lead
+    - name: archived
+      promoted_from: production_supercision_or_deprecate
+
+models:
+  - name: eta
+    owner: core-eta-team
+    sla_p95_ms: 150
+    retention_versions: 10
+  - name: dispatcher-routing
+    owner: logistics-routing-team
+    sla_p95_ms: 80
+    retention_versions: 10
+
+lineage:
+  required_fields:
+    - git_sha
+    - dataset_hash
+    - training_run_id
+    - base_docker_image_digest
+    - hyperparameter_config_url
