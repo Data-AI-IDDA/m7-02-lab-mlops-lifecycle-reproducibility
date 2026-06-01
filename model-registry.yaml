@@ -1,0 +1,45 @@
+registry:
+  name: northstar-models
+  stages:
+    - name: staging
+      promoted_from: evaluation
+      promotion_rule: automatic
+      gates:
+        - "ETA evaluation: p95 latency ≤ 150 ms on the frozen validation dataset"
+        - "ETA evaluation: MAE ≤ 2.3 min overall and city-level MAE ≤ 3.0 for the bottom 3 cities"
+        - "Drift check: KS statistic ≤ 0.05 for top 5 production features between training snapshot and last deploy snapshot"
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - "Canary success: 1% of traffic for 1 hour with error rate ≤ 0.1% and latency p95 ≤ 150 ms"
+        - "Operational readiness: system throughput ≥ 200 RPS with CPU ≤ 70% and memory within expected bounds"
+        - "Business calibration check: ETA bias ≤ 3% across the four largest delivery regions"
+      approvers:
+        - ML Engineer
+        - SRE
+    - name: archived
+      promoted_from: production
+      promotion_rule: automatic
+      gates:
+        - "Model version older than 180 days and replaced by a newer production version"
+        - "Model removed after sustained SLA breach or confirmed concept drift in production"
+
+models:
+  - name: eta
+    owner: ML Platform
+    sla_p95_ms: 150
+    retention_versions: 10
+  - name: dispatcher-routing
+    owner: ML Platform
+    sla_p95_ms: 80
+    retention_versions: 10
+
+lineage:
+  required_fields:
+    - git_sha
+    - dataset_hash
+    - training_run_id
+    - model_uri
+    - evaluation_report_uri
+    - feature_snapshot_hash
