@@ -1,0 +1,101 @@
+registry:
+  name: northstar-models
+  backend: MLflow Model Registry  # hosted on AWS, backed by RDS (PostgreSQL) for metadata and S3 for artifacts
+  artifact_store: s3://northstar-models/  # all model artifacts stored here under models/<model_name>/run_id=<run_id>/
+
+  stages:
+    - name: staging
+      promoted_from: >
+        A completed MLflow training run that passes all automated evaluation gates.
+        Promotion is triggered automatically by the CI/CD pipeline (GitHub Actions) when
+        eval_report.json is written and all gate conditions are satisfied.
+      promotion_rule: automatic
+      gates:
+        # ETA model gates (applied when model.name == "eta")
+        - eta_mae_hours_lte: 0.35          # Mean Absolute Error on frozen eval set must be <= 0.35 hours
+        - eta_p95_latency_ms_lte: 120      # p95 inference latency on eval batch must be <= 120 ms (20 ms headroom below SLA)
+        - eta_per_city_mae_lte: 0.50       # MAE must be <= 0.50 hours for the bottom 3 cities by volume
+        - eta_no_regression_vs_champion: true  # New model MAE must not be more than 2% worse than current Production model on frozen eval set
+        # Dispatcher routing model gates (applied when model.name == "dispatcher-routing")
+        - dispatcher_macro_f1_gte: 0.82    # Macro F1 on frozen eval set must be >= 0.82
+        - dispatcher_per_city_f1_gte: 0.70 # Per-city F1 must be >= 0.70 for the bottom 3 cities by pickup volume
+        - dispatcher_p95_latency_ms_lte: 65  # p95 inference latency must be <= 65 ms (15 ms headroom below SLA)
+        # Shared gates — apply to all models
+        - unit_tests_pass: true            # All unit tests in the repo must pass (pytest exit code 0)
+        - integration_tests_pass: true     # Model loading and inference integration tests must pass
+        - no_data_leakage_check: true      # Automated check confirms no feature uses post-prediction timestamps
+        - model_schema_validation: true    # Input/output schema matches the registered schema contract (Great Expectations)
+
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual  # requires explicit human approval via MLflow UI or CLI
+      gates:
+        # Canary rollout gates — measured over 24 hours at 5% traffic
+        - canary_p95_latency_ms_lte: 150   # p95 latency on live canary traffic must stay under the production SLA
+        - canary_error_rate_pct_lte: 0.5   # HTTP 5xx error rate on canary traffic must be <= 0.5%
+        - canary_mae_no_regression: true   # Canary MAE on live post-delivery ground truth must not exceed Production MAE by more than 5%
+        - canary_traffic_pct: 5            # Canary receives exactly 5% of live traffic during evaluation window
+        - canary_window_hours: 24          # Canary must run for at least 24 hours before promotion is allowed
+        # Fairness / slice gate
+        - eta_per_region_mae_no_cliff: true  # No single region's MAE may exceed 1.5x the global MAE (prevents hidden regional failures)
+      approvers:
+        - ml_lead          # Machine Learning Lead — reviews canary metrics and eval report
+        - ops_lead         # Operations Lead — confirms deployment health and rollback readiness
+
+    - name: archived
+      promoted_from: >
+        A model version is automatically archived when a newer version is promoted to Production
+        and has been serving 100% of traffic for at least 30 days without rollback.
+        Any Staging version older than 60 days without a Production promotion is also archived automatically.
+      retention_policy:
+        keep_versions: 10          # Keep the 10 most recent archived versions per model for rollback
+        delete_after_days: 365     # Hard-delete archived versions older than 1 year (compliance: keep at least 1 year)
+
+
+models:
+  - name: eta
+    description: >
+      Predicts delivery arrival time for NorthStar Logistics packages.
+      Used for customer-facing ETA display and internal courier scheduling.
+    owner: ml-team            # GitHub team: @northstar/ml-team
+    oncall: ml-oncall-rotation  # PagerDuty rotation handles alerts
+    inference_type: online
+    target_rps: 200
+    sla_p95_ms: 150           # p95 inference latency must be <= 150 ms in production
+    framework: onnx            # Models must be exported to ONNX format before registration
+    retraining_cadence: every_2_weeks   # Scheduled retraining job runs every 14 days
+    drift_check_cadence: daily          # EvidentlyAI drift report generated daily against training distribution
+    retention_versions: 10
+    input_schema_version: "1.3"   # Registered schema in the schema registry (Great Expectations suite: eta_input_v1.3)
+    output_schema_version: "1.1"
+
+  - name: dispatcher-routing
+    description: >
+      Selects which courier should accept each pickup request.
+      Optimises for courier proximity, capacity, and historical on-time rate.
+    owner: ml-team
+    oncall: ml-oncall-rotation
+    inference_type: online
+    target_rps: 50
+    sla_p95_ms: 80            # p95 inference latency must be <= 80 ms in production
+    framework: onnx
+    retraining_cadence: monthly   # Scheduled retraining job runs on the 1st of each month
+    drift_check_cadence: weekly   # EvidentlyAI drift report generated weekly
+    retention_versions: 10
+    input_schema_version: "2.0"
+    output_schema_version: "1.0"
+
+
+lineage:
+  # Every model version registered in the registry MUST include all of the following fields.
+  # Registration will be rejected by the CI/CD gate if any field is missing or empty.
+  required_fields:
+    - git_sha           # Full 40-character SHA of the commit used to run training (e.g. a1b2c3d4e5f6...)
+    - dataset_hash      # SHA-256 hash of the versioned training dataset (e.g. sha256-9f86d08...)
+    - feature_store_version  # Feature store snapshot version used for training (e.g. eta_features:v42)
+    - mlflow_run_id     # MLflow run ID linking to all logged metrics, params, and artifacts (e.g. 7f3a2b1c...)
+    - docker_image_sha  # SHA-256 digest of the Docker training image (e.g. sha256-4d8f2a...)
+    - eval_report_uri   # S3 URI of the eval_report.json produced during automated evaluation
+    - training_config_uri  # S3 URI of the config.yaml used for this training run (includes hyperparameters)
+
+  lineage_storage: mlflow  # All lineage fields are stored as MLflow run tags and model version tags
