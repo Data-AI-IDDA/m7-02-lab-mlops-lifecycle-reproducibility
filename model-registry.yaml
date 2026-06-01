@@ -1,0 +1,41 @@
+registry:
+  name: northstar-models
+  stages:
+    - name: staging
+      promoted_from: automated_training_pipeline
+      promotion_rule: automatic
+      gates:
+        - "Validation Mean Absolute Error (MAE) <= 3.5 minutes on the frozen evaluation set"
+        - "No single city slice has an MAE > 6.0 minutes (ensuring fairness across geographic regions)"
+        - "Model artifact format must be strictly valid ONNX"
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - "Successful 48-hour Shadow Deployment with 0% error rate on 200 RPS traffic"
+        - "P95 Inference Latency under simulation <= 120ms (leaving a safety margin for the 150ms SLA)"
+        - "Successful dependency vulnerability scan (Trivy check passes with 0 Critical vulnerabilities)"
+      approvers:
+        - Lead MLOps Engineer
+        - Logistics Product Owner
+    - name: archived
+      promoted_from: production_deprecate_or_fail
+      retention_rule: "Triggered automatically when a newer version is promoted to Production or if a critical data drift / model degradation is detected in production requiring an emergency rollback."
+
+models:
+  - name: eta
+    owner: eta-prediction-team
+    sla_p95_ms: 150
+    retention_versions: 10
+  - name: dispatcher-routing
+    owner: routing-optimization-team
+    sla_p95_ms: 80
+    retention_versions: 10
+
+lineage:
+  required_fields:
+    - git_sha
+    - dataset_hash
+    - mlflow_run_id
+    - docker_image_uri
+    - training_pipeline_version
