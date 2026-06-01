@@ -1,0 +1,106 @@
+# NorthStar Logistics — Model Registry Specification
+
+registry:
+  name: northstar-models
+  backend: mlflow  # Self-hosted MLflow on EKS, S3 artifact store
+  stages:
+
+    - name: staging
+      promoted_from: |
+        A successful CI training run that passes all offline evaluation gates.
+        Promotion is triggered automatically by the training pipeline after
+        metrics.json passes all thresholds against the frozen evaluation set
+        (eval_hash must match the registered eval_hash in the registry).
+      promotion_rule: automatic
+      gates:
+        # Regression accuracy — overall
+        - "MAE on frozen eval set (eval_hash=sha256:def456) ≤ 4.2 minutes"
+        # Regression accuracy — geographic fairness slice
+        - "Per-city MAE ≤ 6.0 minutes for every city in the bottom-3 city bucket
+           (defined as the 3 cities with lowest training-sample count per quarter)"
+        # Latency — measured via ONNX Runtime benchmark on a c5.xlarge instance
+        - "P95 inference latency ≤ 150 ms at batch_size=1 (ETA model SLA)"
+        - "P95 inference latency ≤ 80 ms at batch_size=1 (dispatcher-routing SLA)"
+        # Safety — no regressions on known-hard cases
+        - "MAE on edge-case slice (weather=severe, hour∈[22,6]) ≤ 8.0 minutes"
+        # Artifact integrity
+        - "ONNX model passes onnxruntime.checker.check_model() with no warnings"
+        # Lineage completeness — all required_fields present in run metadata
+        - "All lineage.required_fields present and non-null in MLflow run tags"
+
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        # Canary metrics — 5% traffic for minimum 2 hours before review
+        - "Canary MAE (live predictions vs T+1hr actuals) within 0.5 min of
+           current production MAE over the same 2-hour window"
+        - "Canary HTTP error rate < 0.1% over the canary window"
+        - "Canary P95 latency ≤ model SLA (150 ms ETA, 80 ms dispatcher)"
+        # Slice parity on live traffic
+        - "Canary per-city MAE does not regress > 10% versus current production
+           on any individual city with ≥ 50 predictions in the canary window"
+        # Rollback plan confirmed
+        - "Previous production version is in Archived stage and rollback runbook
+           has been reviewed in the PR (link required in approval comment)"
+      approvers:
+        - ml-lead          # ML team lead — accountable for model quality
+        - sre-oncall       # SRE on-call — accountable for serving reliability
+      # Both approvers must approve in GitHub PR before pipeline proceeds.
+      # Approval expires after 48 hours; re-approval required if code changes.
+
+    - name: archived
+      promoted_from: |
+        Any model version that was previously in production and has been
+        superseded by a newer production promotion. Archival is automatic:
+        when version N is promoted to production, version N-1 is immediately
+        moved to archived. Archived versions are retained for rollback and
+        audit purposes per retention_versions setting below.
+        Models can also be manually archived from staging if they are
+        abandoned (no activity for 30 days).
+
+models:
+  - name: eta
+    description: "Predicts package arrival time at delivery address"
+    owner: ml-platform-team          # PagerDuty rotation: ml-platform
+    serving_pattern: online          # Real-time, synchronous
+    rps_p99: 200
+    sla_p95_ms: 150
+    retraining_cadence: "every 2 weeks (Monday 02:00 UTC, automated)"
+    eval_set_hash: "sha256:def456"   # Must be updated when eval set is refreshed; requires ADR
+    retention_versions: 10           # Older archived versions deleted from S3 after limit
+    alerting:
+      mae_7d_avg_threshold: 5.5      # minutes — triggers automatic retraining webhook
+      feature_psi_threshold: 0.20    # Population Stability Index — triggers drift alert
+      latency_p95_threshold_ms: 150  # Prometheus alert fires, pages SRE on-call
+
+  - name: dispatcher-routing
+    description: "Assigns incoming pickup requests to optimal courier"
+    owner: dispatch-ml-team          # PagerDuty rotation: dispatch-ml
+    serving_pattern: online
+    rps_p99: 50
+    sla_p95_ms: 80
+    retraining_cadence: "monthly (1st of month, 03:00 UTC, automated)"
+    eval_set_hash: "sha256:cde789"
+    retention_versions: 10
+    alerting:
+      accuracy_7d_avg_threshold: 0.87  # acceptance-rate proxy metric
+      feature_psi_threshold: 0.20
+      latency_p95_threshold_ms: 80
+
+lineage:
+  # Every registered model version MUST carry these tags in its MLflow run.
+  # The CI pipeline validation step will fail if any field is missing or null.
+  required_fields:
+    - git_sha               # Full 40-char commit SHA of training code; not branch name
+    - dataset_hash          # sha256 of the DVC-tracked dataset snapshot used for training
+    - eval_set_hash         # sha256 of the frozen evaluation parquet file
+    - docker_image_digest   # SHA256 digest of the training container (e.g. sha256:abc…)
+    - mlflow_run_id         # The MLflow run that produced this model artifact
+    - training_start_utc    # ISO-8601 timestamp when training job started
+    - random_seed           # Integer seed passed to all libraries (numpy, torch, sklearn)
+
+  # Optional but strongly recommended fields (warnings emitted if absent):
+  recommended_fields:
+    - feature_store_version  # DVC tag of feature engineering pipeline version
+    - upstream_model_uri     # For models that depend on another model's outputs
