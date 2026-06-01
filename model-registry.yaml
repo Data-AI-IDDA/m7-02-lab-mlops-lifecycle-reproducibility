@@ -1,0 +1,80 @@
+registry:
+  name: northstar-models
+  backend: mlflow
+  artifact_store: s3://northstar-ml-artifacts/{model_name}/{run_id}/
+
+  stages:
+    - name: staging
+      promoted_from: training_run_finished
+      promotion_rule: automatic
+      gates:
+        - run_id, git_sha, dataset_hash, feature_schema_version, training_image_digest, random_seed, model_uri all set (non-null)
+        - evaluation_report.json on the run, < 24h old
+        - ONNX loads on onnxruntime 1.17.x; feature_schema_version matches input shape (eta: 42 cols, dispatch: 18 cols)
+        - eta: holdout MAE <= 8.5 min, p90 abs error <= 18 min, model.onnx <= 50 MB
+        - dispatcher-routing: macro-F1 >= 0.84, worst-of-bottom-3-cities F1 >= 0.70, model.onnx <= 20 MB
+
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual  # production promotion gate
+      gates:
+        - candidate beats current production on primary metric (eta MAE down; dispatch macro-F1 up)
+        - no staging model with a better primary metric in the last 7 days
+        - shadow replay: eta p95 <= 120 ms @ 200 RPS; dispatch p95 <= 65 ms @ 50 RPS
+        - canary rollout passes: 5% (eta) / 10% (dispatch) for 30 min, 5xx < 0.1%
+        - canary p95: eta <= 150 ms, dispatch <= 80 ms
+        - no open P1/P2 on the candidate run_id in PagerDuty
+      approvers:
+        - ml-tech-lead
+        - on-call-sre
+      rollback:
+        trigger: canary rollout fails any gate above
+        action: revert K8s to previous production model URI; keep failed candidate in Staging
+
+    - name: archived
+      promoted_from: production
+      promotion_rule: automatic
+      gates:
+        - replaced in production for >= 14 days, or ML-ARCH retire ticket approved
+        - model URI not referenced in any live deployment manifest
+
+models:
+  - name: eta
+    owner: eta-squad
+    format: onnx
+    retrain_cadence_days: 14
+    sla_p95_ms: 150
+    retention_versions: 10
+    evaluation:
+      holdout: s3://northstar-ml-datasets/eta/holdout-v3.dvc
+      primary_metric: mae_minutes
+      threshold: 8.5
+    canary_rollout:
+      traffic_percent: 5
+      duration_minutes: 30
+      p95_ms_max: 150
+
+  - name: dispatcher-routing
+    owner: dispatch-squad
+    format: onnx
+    retrain_cadence_days: 30
+    sla_p95_ms: 80
+    retention_versions: 10
+    evaluation:
+      holdout: s3://northstar-ml-datasets/dispatch/holdout-v2.dvc
+      primary_metric: macro_f1
+      threshold: 0.84
+    canary_rollout:
+      traffic_percent: 10
+      duration_minutes: 30
+      p95_ms_max: 80
+
+lineage:
+  required_fields:
+    - git_sha
+    - dataset_hash
+    - feature_schema_version
+    - training_image_digest
+    - run_id
+    - random_seed
+    - model_uri
