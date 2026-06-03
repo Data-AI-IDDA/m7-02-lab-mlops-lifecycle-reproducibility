@@ -1,0 +1,55 @@
+registry:
+  name: northstar-models
+  stages:
+    - name: staging
+      promoted_from: successful_training_run  # MLflow run_id with status=FINISHED
+      promotion_rule: automatic
+      gates:
+        - mae_minutes <= 4.0 on frozen eval set (2,000 held-out deliveries)
+        - rmse_minutes <= 6.0 on frozen eval set
+        - per_city_mae_minutes <= 6.0 on bottom 3 cities by volume
+        - inference_p95_ms <= 150 on 500-request load test
+        - no data schema drift (PSI <= 0.1) between training set and last 7-day prod traffic
+
+    - name: production
+      promoted_from: staging
+      promotion_rule: manual
+      gates:
+        - canary_rollout_5pct: p95 latency <= 150 ms sustained over 1 hour
+        - canary_rollout_5pct: MAE does not regress more than 0.5 min vs current prod version
+        - per_city_mae_minutes <= 6.0 on bottom 3 cities in live canary traffic
+        - no P1/P2 alerts fired during canary window
+      approvers:
+        - ml_lead          # signs off on model quality gates
+        - qa_engineer      # signs off on canary traffic report
+
+    - name: archived
+      promoted_from: production  # triggered by either condition below
+      archival_triggers:
+        - superseded_by_newer_production_version  # auto: new version reaches production
+        - inactive_in_production_days >= 90       # auto: model not serving for 90+ days
+
+models:
+  - name: eta
+    owner: ml_platform_team
+    sla_p95_ms: 150
+    retention_versions: 10
+    retrain_cadence: every_14_days
+    serving_rps: 200
+    inference_type: online
+
+  - name: dispatcher-routing
+    owner: routing_team
+    sla_p95_ms: 80
+    retention_versions: 10
+    retrain_cadence: every_30_days
+    serving_rps: 50
+    inference_type: online
+
+lineage:
+  required_fields:
+    - git_sha           # exact commit that produced the training code
+    - dataset_hash      # sha256 of the versioned parquet snapshot used for training
+    - mlflow_run_id     # links back to params, metrics, and artifacts in MLflow
+    - training_image    # docker image digest (e.g. sha256:abc123) for environment reproducibility
+    - random_seed       # integer seed passed to model init and data shuffling
